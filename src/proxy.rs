@@ -237,7 +237,7 @@ impl Proxy {
     /// ```
     /// # extern crate reqwest;
     /// # fn run() -> Result<(), Box<dyn std::error::Error>> {
-    /// let target = reqwest::Url::parse("https://my.prox")?;
+    /// let target = Proxy::all("https://my.prox")?;
     /// let client = reqwest::Client::builder()
     ///     .proxy(reqwest::Proxy::custom(move |url| {
     ///         if url.host_str() == Some("hyper.rs") {
@@ -251,12 +251,12 @@ impl Proxy {
     /// # }
     /// # fn main() {}
     /// ```
-    pub fn custom<F, U: IntoProxy>(fun: F) -> Proxy
+    pub fn custom<F>(fun: F) -> Proxy
     where
-        F: Fn(&Url) -> Option<U> + Send + Sync + 'static,
+        F: Fn(&Url) -> Option<Proxy> + Send + Sync + 'static,
     {
         Proxy::new(Intercept::Custom(Custom {
-            func: Arc::new(move |url| fun(url).map(IntoProxy::into_proxy)),
+            func: Arc::new(move |url| fun(url)),
             no_proxy: None,
         }))
     }
@@ -524,15 +524,13 @@ impl Matcher {
     }
 
     pub(crate) fn intercept(&self, dst: &Uri) -> Option<Intercepted> {
-        let inner = match self.inner {
-            Matcher_::Util(ref m) => m.intercept(dst),
-            Matcher_::Custom(ref c) => c.call(dst),
-        };
-
-        inner.map(|inner| Intercepted {
-            inner,
-            extra: self.extra.clone(),
-        })
+        match self.inner {
+            Matcher_::Util(ref m) => m.intercept(dst).map(|inner| Intercepted {
+                inner,
+                extra: self.extra.clone(),
+            }),
+            Matcher_::Custom(ref c) => c.call(dst).map(|i| i.or_extra(&self.extra)),
+        }
     }
 
     /// Return whether this matcher might provide HTTP (not s) auth.
@@ -604,6 +602,16 @@ impl Intercepted {
     #[cfg(feature = "socks")]
     pub(crate) fn raw_auth(&self) -> Option<(&str, &str)> {
         self.inner.raw_auth()
+    }
+
+    fn or_extra(self, extra: &Extra) -> Self {
+        Intercepted {
+            inner: self.inner,
+            extra: Extra {
+                auth: self.extra.auth.or_else(|| extra.auth.clone()),
+                misc: self.extra.misc.or_else(|| extra.misc.clone()),
+            },
+        }
     }
 }
 
@@ -767,12 +775,12 @@ fn url_auth(url: &mut Url, username: &str, password: &str) {
 
 #[derive(Clone)]
 struct Custom {
-    func: Arc<dyn Fn(&Url) -> Option<crate::Result<Url>> + Send + Sync + 'static>,
+    func: Arc<dyn Fn(&Url) -> Option<Proxy> + Send + Sync + 'static>,
     no_proxy: Option<NoProxy>,
 }
 
 impl Custom {
-    fn call(&self, uri: &http::Uri) -> Option<matcher::Intercept> {
+    fn call(&self, uri: &http::Uri) -> Option<Intercepted> {
         let url = format!(
             "{}://{}{}{}",
             uri.scheme()?,
@@ -783,16 +791,23 @@ impl Custom {
         .parse()
         .expect("should be valid Url");
 
-        (self.func)(&url)
-            .and_then(|result| result.ok())
-            .and_then(|target| {
-                let m = matcher::Matcher::builder()
-                    .all(String::from(target))
-                    .build();
+        let target = (self.func)(&url)?;
 
-                m.intercept(uri)
-            })
-        //.map(|scheme| scheme.if_no_auth(&self.auth))
+        let intercept_url = match target.intercept {
+            Intercept::All(url) | Intercept::Http(url) | Intercept::Https(url) => url,
+            // Don't allow nesting
+            Intercept::Custom(_) => return None,
+        };
+
+        let m = matcher::Matcher::builder()
+            .all(String::from(intercept_url))
+            .build();
+        let inner = m.intercept(uri)?;
+
+        Some(Intercepted {
+            inner,
+            extra: target.extra,
+        })
     }
 }
 
@@ -863,11 +878,11 @@ mod tests {
         let target2 = "https://example.domain/";
         let p = Proxy::custom(move |url| {
             if url.host_str() == Some("hyper.rs") {
-                target1.parse().ok()
+                Proxy::all(target1).ok()
             } else if url.scheme() == "http" {
-                target2.parse().ok()
+                Proxy::all(target2).ok()
             } else {
-                None::<Url>
+                None
             }
         })
         .into_matcher();
@@ -897,7 +912,7 @@ mod tests {
     #[test]
     fn test_custom_with_custom_auth_header() {
         let target = "http://example.domain/";
-        let p = Proxy::custom(move |_| target.parse::<Url>().ok())
+        let p = Proxy::custom(move |_| Proxy::all(target).ok())
             .custom_http_auth(http::HeaderValue::from_static("testme"))
             .into_matcher();
 
